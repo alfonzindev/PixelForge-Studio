@@ -1,0 +1,677 @@
+rules_version = '2';
+
+// ===============================================================
+// PixelForge Studio — Cloud Firestore Security Rules (Prototype)
+// ===============================================================
+//
+// Architecture & Privacy Guarantees:
+//   - Two independent frontend apps (`optimizer/` and `admin/`) share
+//     Firebase Auth and Firestore ONLY for accounts, plans,
+//     subscriptions, advertisements, settings, and admin governance.
+//   - ZERO user photos, media files, or image blobs are ever stored in
+//     Firestore; image processing runs 100% locally in the browser.
+//     All media/image collection paths are explicitly denied.
+//   - Authorization roles are sourced EXCLUSIVELY from Firebase Auth
+//     Custom Claims (`request.auth.token.role` in
+//     ['superadmin', 'admin', 'moderator', 'support']). Client-supplied
+//     document role fields are never trusted.
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (must match Firebase Auth UID)
+// Fields:
+//   - id: string (optional, immutable, must equal userId)
+//   - name: string (required, 1..120 chars) - display name
+//   - email: string (required, immutable, valid email 5..254 chars)
+//   - company: string (optional, 0..120 chars)
+//   - country: string (optional, 0..80 chars)
+//   - plan: string (required, enum: 'free' | 'pro' | 'enterprise')
+//   - status: string (required, enum: 'active' | 'suspended' | 'deactivated')
+//   - createdAt: timestamp | ISO-8601 string (required, immutable)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//   - lastActiveAt: timestamp | ISO-8601 string (optional)
+//   - localSessionsCount: int (optional, 0..10000000)
+//   - notes: list<string> (optional, staff-only, max 100 items, <= 20000 total chars)
+//   - authProvider: string (optional, immutable, 'firebase')
+//   - NOTE: 'role' is strictly forbidden in user documents.
+//
+// Collection: advertisements
+// Document ID: {adId}
+// Fields:
+//   - id: string (optional, immutable, must equal adId)
+//   - title: string (required, 1..160 chars)
+//   - description: string (required, 1..500 chars)
+//   - placement: string (required, enum: 'landing_banner' | 'workspace_sidebar' | 'dashboard_card')
+//   - active: bool (required)
+//   - startDate: string (required, YYYY-MM-DD or ISO-8601, <= endDate)
+//   - endDate: string (required, YYYY-MM-DD or ISO-8601)
+//   - targetUrl: string (optional, http(s) URL, 8..2048 chars)
+//   - imageUrl: string (optional, http(s) URL, 8..2048 chars; no data URIs/blobs)
+//   - impressionsDemo: int (optional, 0..1000000000)
+//   - clicksDemo: int (optional, 0..1000000000)
+//   - createdAt: timestamp | ISO-8601 string (required, immutable)
+//   - updatedAt: timestamp | ISO-8601 string (required)
+//
+// Collection: plans
+// Document ID: {planId} ('free' | 'pro' | 'enterprise')
+// Fields:
+//   - id: string (optional, immutable, must equal planId)
+//   - name: string (required, 1..80 chars)
+//   - tagline: string (required, 1..200 chars)
+//   - monthlyPriceLabel: string (required, 1..80 chars)
+//   - monthlyPriceCents: int (optional, 0..10000000)
+//   - maxBatchSize: string (required, 1..100 chars)
+//   - prioritySupport: bool (required)
+//   - customPresetsLimit: string (required, 1..100 chars)
+//   - benefits: list<string> (required, max 20 items, <= 3000 total chars)
+//   - active: bool (required)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// Collection: subscriptions
+// Document ID: {subId}
+// Fields:
+//   - id: string (optional, immutable, must equal subId)
+//   - userId: string (required, immutable, 1..128 chars)
+//   - customerName: string (required, 1..120 chars)
+//   - customerEmail: string (required, valid email 5..254 chars)
+//   - plan: string (required, enum: 'free' | 'pro' | 'enterprise')
+//   - status: string (required, enum: 'active' | 'trialing' | 'past_due' | 'canceled')
+//   - validFrom: string (required, YYYY-MM-DD or ISO-8601, <= validUntil)
+//   - validUntil: string (required, YYYY-MM-DD or ISO-8601)
+//   - providerStatus: string (required, enum: 'unconnected' | 'ready')
+//   - createdAt: timestamp | ISO-8601 string (optional, immutable)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// Collection: staff
+// Document ID: {staffId} (Firebase Auth UID of staff member)
+// NOTE: Directory metadata only; real RBAC uses Firebase Auth Custom Claims.
+// Fields:
+//   - id: string (optional, immutable, must equal staffId)
+//   - name: string (required, 1..120 chars)
+//   - email: string (required, immutable, valid email 5..254 chars)
+//   - role: string (required, enum: 'superadmin' | 'admin' | 'moderator' | 'support')
+//   - active: bool (required)
+//   - lastLoginAt: timestamp | ISO-8601 string (optional)
+//   - createdAt: timestamp | ISO-8601 string (required, immutable)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// Collection: auditLogs
+// Document ID: {logId} (append-only, immutable)
+// Fields:
+//   - id: string (optional, must equal logId)
+//   - timestamp: timestamp (recent) | ISO-8601 string (required)
+//   - actorEmail: string (required, must match request.auth.token.email)
+//   - actorRole: string (required, must match request.auth.token.role)
+//   - action: string (required, strict AuditActionType enum)
+//   - target: string (required, 1..200 chars)
+//   - details: string (required, 1..1000 chars)
+//   - environment: string (required, enum: 'firebase' | 'demo')
+//
+// Collection: settings
+// Document ID: 'public' (publicly readable, strictly non-PII) | 'platform' | 'global' (staff-only)
+// Fields (public):
+//   - publicDomain: string (required, http(s) URL, 8..2048 chars)
+//   - maintenanceBanner: bool (required)
+//   - allowNewRegistrations: bool (required)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+// Fields (platform/global):
+//   - publicDomain: string (required, http(s) URL)
+//   - adminDomain: string (required, http(s) URL)
+//   - maintenanceBanner: bool (required)
+//   - allowNewRegistrations: bool (required)
+//   - enforceBackendSuspensionCheck: bool (required)
+//   - sessionTimeoutMinutes: int (required, 5..1440)
+//   - updatedAt: timestamp | ISO-8601 string (optional)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Auth & RBAC Helper Functions (Custom Claims ONLY)
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRole(role) {
+      return isAuthenticated()
+        && 'role' in request.auth.token
+        && request.auth.token.role == role;
+    }
+
+    function hasAnyRole(roles) {
+      return isAuthenticated()
+        && 'role' in request.auth.token
+        && request.auth.token.role in roles;
+    }
+
+    function isSuperAdmin() {
+      return hasRole('superadmin');
+    }
+
+    function isAdminOrSuper() {
+      return hasAnyRole(['superadmin', 'admin']);
+    }
+
+    function isModeratorOrAbove() {
+      return hasAnyRole(['superadmin', 'admin', 'moderator']);
+    }
+
+    function isStaff() {
+      return hasAnyRole(['superadmin', 'admin', 'moderator', 'support']);
+    }
+
+    // Verifies that the authenticated non-staff user exists and is not suspended/deactivated
+    function isActiveUser() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'active';
+    }
+
+    // Standard UID integrity helpers
+    function uidUnchanged() {
+      return !('userId' in request.resource.data)
+        || request.resource.data.userId == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('userId' in request.resource.data)
+        || request.resource.data.userId == resource.data.userId;
+    }
+
+    // ===============================================================
+    // Schema & Primitive Validation Helpers
+    // ===============================================================
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 254
+        && email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    // Strict http(s) URL validation (blocks data: URIs, javascript:, and oversized strings)
+    function isValidUrl(url) {
+      return url is string
+        && url.size() >= 8
+        && url.size() <= 2048
+        && url.matches('^https?://[^\\s]+$');
+    }
+
+    function isValidOptionalUrl(data, field) {
+      return !(field in data) || isValidUrl(data[field]);
+    }
+
+    // Calendar date format YYYY-MM-DD
+    function isValidCalendarDate(dateStr) {
+      return dateStr is string
+        && dateStr.size() == 10
+        && dateStr.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$');
+    }
+
+    // ISO-8601 timestamp string format (format check only; prefer Firestore timestamp)
+    function isValidIsoTimestampString(ts) {
+      return ts is string
+        && ts.size() >= 20
+        && ts.size() <= 35
+        && ts.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?(Z|[+-]\\d{2}:\\d{2})$');
+    }
+
+    function isValidDateTime(val) {
+      return val is timestamp || isValidIsoTimestampString(val);
+    }
+
+    function isValidDateField(val) {
+      return isValidCalendarDate(val) || isValidIsoTimestampString(val);
+    }
+
+    function isRecent(time) {
+      return time is timestamp
+        && time > request.time - duration.value(5, 'm')
+        && time <= request.time;
+    }
+
+    function isValidNonNegativeInt(val, maxVal) {
+      return val is int && val >= 0 && val <= maxVal;
+    }
+
+    // Validates a list of strings with item-count and aggregate-character DoS caps.
+    // Note: list.join('') also rejects non-string elements in Firestore Rules CEL.
+    function isValidStringList(listVal, maxItems, maxTotalChars) {
+      return listVal is list
+        && listVal.size() <= maxItems
+        && (listVal.size() == 0 || listVal.join('').size() <= maxTotalChars);
+    }
+
+    function isValidPlanTier(plan) {
+      return plan in ['free', 'pro', 'enterprise'];
+    }
+
+    function isValidAccountStatus(status) {
+      return status in ['active', 'suspended', 'deactivated'];
+    }
+
+    function isValidStaffRole(role) {
+      return role in ['superadmin', 'admin', 'moderator', 'support'];
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidUser(data, userId) {
+      return hasOnlyAllowedFields([
+          'id', 'name', 'email', 'company', 'country',
+          'plan', 'status', 'createdAt', 'updatedAt',
+          'lastActiveAt', 'localSessionsCount', 'notes', 'authProvider'
+        ])
+        && hasRequiredFields(['name', 'email', 'plan', 'status', 'createdAt'])
+        && !('role' in data)
+        && (!('id' in data) || (data.id is string && data.id == userId))
+        && isValidString(data.name, 1, 120)
+        && isValidEmail(data.email)
+        && isValidOptionalString(data, 'company', 0, 120)
+        && isValidOptionalString(data, 'country', 0, 80)
+        && isValidPlanTier(data.plan)
+        && isValidAccountStatus(data.status)
+        && isValidDateTime(data.createdAt)
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt))
+        && (!('lastActiveAt' in data) || isValidDateTime(data.lastActiveAt))
+        && (!('localSessionsCount' in data) || isValidNonNegativeInt(data.localSessionsCount, 10000000))
+        && (!('notes' in data) || isValidStringList(data.notes, 100, 20000))
+        && (!('authProvider' in data) || data.authProvider == 'firebase');
+    }
+
+    function isValidAdvertisement(data, adId) {
+      return hasOnlyAllowedFields([
+          'id', 'title', 'description', 'imageUrl', 'targetUrl',
+          'placement', 'startDate', 'endDate', 'active',
+          'impressionsDemo', 'clicksDemo', 'createdAt', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'title', 'description', 'placement', 'startDate',
+          'endDate', 'active', 'createdAt', 'updatedAt'
+        ])
+        && (!('id' in data) || (data.id is string && data.id == adId))
+        && isValidString(data.title, 1, 160)
+        && isValidString(data.description, 1, 500)
+        && data.placement in ['landing_banner', 'workspace_sidebar', 'dashboard_card']
+        && data.active is bool
+        && isValidDateField(data.startDate)
+        && isValidDateField(data.endDate)
+        && (!(isValidCalendarDate(data.startDate) && isValidCalendarDate(data.endDate))
+            || data.startDate <= data.endDate)
+        && isValidOptionalUrl(data, 'targetUrl')
+        && isValidOptionalUrl(data, 'imageUrl')
+        && (!('impressionsDemo' in data) || isValidNonNegativeInt(data.impressionsDemo, 1000000000))
+        && (!('clicksDemo' in data) || isValidNonNegativeInt(data.clicksDemo, 1000000000))
+        && isValidDateTime(data.createdAt)
+        && isValidDateTime(data.updatedAt);
+    }
+
+    function isValidPlan(data, planId) {
+      return isValidPlanTier(planId)
+        && hasOnlyAllowedFields([
+          'id', 'name', 'tagline', 'monthlyPriceLabel', 'monthlyPriceCents',
+          'maxBatchSize', 'prioritySupport', 'customPresetsLimit',
+          'benefits', 'active', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'name', 'tagline', 'monthlyPriceLabel', 'maxBatchSize',
+          'prioritySupport', 'customPresetsLimit', 'benefits', 'active'
+        ])
+        && (!('id' in data) || (data.id is string && data.id == planId))
+        && isValidString(data.name, 1, 80)
+        && isValidString(data.tagline, 1, 200)
+        && isValidString(data.monthlyPriceLabel, 1, 80)
+        && (!('monthlyPriceCents' in data) || isValidNonNegativeInt(data.monthlyPriceCents, 10000000))
+        && isValidString(data.maxBatchSize, 1, 100)
+        && data.prioritySupport is bool
+        && isValidString(data.customPresetsLimit, 1, 100)
+        && isValidStringList(data.benefits, 20, 3000)
+        && data.active is bool
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt));
+    }
+
+    function isValidSubscription(data, subId) {
+      return hasOnlyAllowedFields([
+          'id', 'userId', 'customerName', 'customerEmail', 'plan',
+          'status', 'validFrom', 'validUntil', 'providerStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'userId', 'customerName', 'customerEmail', 'plan',
+          'status', 'validFrom', 'validUntil', 'providerStatus'
+        ])
+        && (!('id' in data) || (data.id is string && data.id == subId))
+        && isValidString(data.userId, 1, 128)
+        && isValidString(data.customerName, 1, 120)
+        && isValidEmail(data.customerEmail)
+        && isValidPlanTier(data.plan)
+        && data.status in ['active', 'trialing', 'past_due', 'canceled']
+        && isValidDateField(data.validFrom)
+        && isValidDateField(data.validUntil)
+        && (!(isValidCalendarDate(data.validFrom) && isValidCalendarDate(data.validUntil))
+            || data.validFrom <= data.validUntil)
+        && data.providerStatus in ['unconnected', 'ready']
+        && (!('createdAt' in data) || isValidDateTime(data.createdAt))
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt));
+    }
+
+    function isValidStaffMember(data, staffId) {
+      return hasOnlyAllowedFields([
+          'id', 'name', 'email', 'role', 'active',
+          'lastLoginAt', 'createdAt', 'updatedAt'
+        ])
+        && hasRequiredFields(['name', 'email', 'role', 'active', 'createdAt'])
+        && (!('id' in data) || (data.id is string && data.id == staffId))
+        && isValidString(data.name, 1, 120)
+        && isValidEmail(data.email)
+        && isValidStaffRole(data.role)
+        && data.active is bool
+        && isValidDateTime(data.createdAt)
+        && (!('lastLoginAt' in data) || isValidDateTime(data.lastLoginAt))
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt));
+    }
+
+    function isValidAuditLog(data, logId) {
+      return hasOnlyAllowedFields([
+          'id', 'timestamp', 'actorEmail', 'actorRole',
+          'action', 'target', 'details', 'environment'
+        ])
+        && hasRequiredFields([
+          'timestamp', 'actorEmail', 'actorRole',
+          'action', 'target', 'details', 'environment'
+        ])
+        && (!('id' in data) || (data.id is string && data.id == logId))
+        && ((data.timestamp is timestamp && isRecent(data.timestamp))
+            || isValidIsoTimestampString(data.timestamp))
+        && isValidEmail(data.actorEmail)
+        && isValidStaffRole(data.actorRole)
+        && data.action in [
+          'ADMIN_LOGIN',
+          'ADMIN_LOGOUT',
+          'USER_SUSPENDED',
+          'USER_ACTIVATED',
+          'USER_DEACTIVATED',
+          'USER_NOTE_ADDED',
+          'AD_CREATED',
+          'AD_UPDATED',
+          'AD_TOGGLED',
+          'AD_DELETED',
+          'PLAN_UPDATED',
+          'SUBSCRIPTION_UPDATED',
+          'ROLE_UPDATED',
+          'SETTINGS_UPDATED'
+        ]
+        && isValidString(data.target, 1, 200)
+        && isValidString(data.details, 1, 1000)
+        && data.environment in ['firebase', 'demo'];
+    }
+
+    // Strict separation: public settings doc may NEVER store internal admin fields or PII
+    function isValidPublicSettings(data) {
+      return hasOnlyAllowedFields([
+          'publicDomain', 'maintenanceBanner', 'allowNewRegistrations', 'updatedAt'
+        ])
+        && hasRequiredFields(['publicDomain', 'maintenanceBanner', 'allowNewRegistrations'])
+        && isValidUrl(data.publicDomain)
+        && data.maintenanceBanner is bool
+        && data.allowNewRegistrations is bool
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt));
+    }
+
+    function isValidPlatformSettings(data) {
+      return hasOnlyAllowedFields([
+          'publicDomain', 'adminDomain', 'maintenanceBanner',
+          'allowNewRegistrations', 'enforceBackendSuspensionCheck',
+          'sessionTimeoutMinutes', 'updatedAt'
+        ])
+        && hasRequiredFields([
+          'publicDomain', 'adminDomain', 'maintenanceBanner',
+          'allowNewRegistrations', 'enforceBackendSuspensionCheck',
+          'sessionTimeoutMinutes'
+        ])
+        && isValidUrl(data.publicDomain)
+        && isValidUrl(data.adminDomain)
+        && data.maintenanceBanner is bool
+        && data.allowNewRegistrations is bool
+        && data.enforceBackendSuspensionCheck is bool
+        && data.sessionTimeoutMinutes is int
+        && data.sessionTimeoutMinutes >= 5
+        && data.sessionTimeoutMinutes <= 1440
+        && (!('updatedAt' in data) || isValidDateTime(data.updatedAt));
+    }
+
+    function isValidSettingsDoc(data, docId) {
+      return (docId == 'public' && isValidPublicSettings(data))
+        || (docId in ['platform', 'global'] && isValidPlatformSettings(data));
+    }
+
+    // ===============================================================
+    // Explicit Privacy Denies: Zero User Images / Media in Firestore
+    // ===============================================================
+
+    match /media/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /images/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /photos/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /uploads/{document=**} {
+      allow read, write: if false;
+    }
+
+    match /files/{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 1. Users Collection (`users/{userId}`)
+    // ===============================================================
+    match /users/{userId} {
+      // Owner can read own profile (allows frontend to detect suspended/deactivated status);
+      // all staff roles can read user records for governance and support.
+      allow read: if isOwner(userId) || isStaff();
+
+      // Authenticated owner may create ONLY their initial free/active profile with no role/notes.
+      allow create: if isOwner(userId)
+        && isValidUser(request.resource.data, userId)
+        && !('notes' in request.resource.data)
+        && request.resource.data.status == 'active'
+        && request.resource.data.plan == 'free'
+        && 'email' in request.auth.token
+        && request.resource.data.email.lower() == request.auth.token.email.lower();
+
+      // Updates always enforce full schema validation and protect immutable identity fields.
+      allow update: if isValidUser(request.resource.data, userId)
+        && areImmutableFieldsUnchanged(['id', 'email', 'createdAt', 'authProvider'])
+        && (
+          // Active owner may ONLY update safe profile fields (`name`, `updatedAt`)
+          (isOwner(userId)
+            && resource.data.status == 'active'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'updatedAt']))
+          ||
+          // Superadmin & Admin may update status (including deactivated), plan, notes, updatedAt
+          (isAdminOrSuper()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'plan', 'notes', 'updatedAt']))
+          ||
+          // Moderator may suspend/reactivate (active <-> suspended) and update notes/updatedAt,
+          // but CANNOT set 'deactivated', touch already deactivated accounts' status, or change plan
+          (hasRole('moderator')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+            && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+                || (resource.data.status != 'deactivated'
+                    && request.resource.data.status in ['active', 'suspended'])))
+        );
+
+      // Client-side account deletion is denied (managed via backend Admin SDK).
+      allow delete: if false;
+
+      // Explicitly deny any subcollections under users (no nested image/media storage).
+      match /{subcollection=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 2. Advertisements Collection (`advertisements/{adId}`)
+    // ===============================================================
+    match /advertisements/{adId} {
+      // Public read ONLY for active campaigns (requires `where('active', '==', true)` for list);
+      // staff roles can read all campaigns including drafts and paused ads.
+      allow read: if resource.data.active == true || isStaff();
+
+      allow create: if isModeratorOrAbove()
+        && isValidAdvertisement(request.resource.data, adId);
+
+      allow update: if isModeratorOrAbove()
+        && isValidAdvertisement(request.resource.data, adId)
+        && areImmutableFieldsUnchanged(['id', 'createdAt']);
+
+      allow delete: if isModeratorOrAbove();
+    }
+
+    // ===============================================================
+    // 3. Subscription Plans Catalog (`plans/{planId}`)
+    // ===============================================================
+    match /plans/{planId} {
+      // Public pricing & feature limits catalog (contains zero PII).
+      allow read: if true;
+
+      allow create: if isAdminOrSuper()
+        && isValidPlan(request.resource.data, planId);
+
+      allow update: if isAdminOrSuper()
+        && isValidPlan(request.resource.data, planId)
+        && areImmutableFieldsUnchanged(['id']);
+
+      allow delete: if isAdminOrSuper();
+    }
+
+    // ===============================================================
+    // 4. Customer Subscriptions (`subscriptions/{subId}`)
+    // ===============================================================
+    match /subscriptions/{subId} {
+      // Active owning user may read their own subscription (queries must filter by userId == uid);
+      // suspended/deactivated users are blocked via isActiveUser(). Staff may read all.
+      allow read: if isStaff()
+        || (isAuthenticated()
+            && resource.data.userId == request.auth.uid
+            && isActiveUser());
+
+      // Writes restricted to superadmin/admin (payment webhooks use Admin SDK).
+      allow create: if isAdminOrSuper()
+        && isValidSubscription(request.resource.data, subId);
+
+      allow update: if isAdminOrSuper()
+        && isValidSubscription(request.resource.data, subId)
+        && uidNotModified()
+        && areImmutableFieldsUnchanged(['id', 'userId', 'createdAt']);
+
+      allow delete: if isAdminOrSuper();
+    }
+
+    // ===============================================================
+    // 5. Admin Staff Directory (`staff/{staffId}`)
+    // ===============================================================
+    match /staff/{staffId} {
+      // Any staff role may view the staff directory.
+      allow read: if isStaff();
+
+      // ONLY superadmin may manage staff records (cannot demote/deactivate/delete self).
+      allow create: if isSuperAdmin()
+        && isValidStaffMember(request.resource.data, staffId);
+
+      allow update: if isSuperAdmin()
+        && isValidStaffMember(request.resource.data, staffId)
+        && areImmutableFieldsUnchanged(['id', 'email', 'createdAt'])
+        && (staffId != request.auth.uid
+            || (request.resource.data.role == resource.data.role
+                && request.resource.data.active == resource.data.active));
+
+      allow delete: if isSuperAdmin() && staffId != request.auth.uid;
+    }
+
+    // ===============================================================
+    // 6. Immutable Audit Logs (`auditLogs/{logId}`)
+    // ===============================================================
+    match /auditLogs/{logId} {
+      // Readable only by superadmin, admin, and moderator (support denied).
+      allow read: if isModeratorOrAbove();
+
+      // Any staff member may append an audit entry strictly attributed to their own Auth token.
+      allow create: if isStaff()
+        && isValidAuditLog(request.resource.data, logId)
+        && 'email' in request.auth.token
+        && request.resource.data.actorEmail.lower() == request.auth.token.email.lower()
+        && request.resource.data.actorRole == request.auth.token.role;
+
+      // Immutable audit trail: updates and deletes are ALWAYS denied from clients.
+      allow update, delete: if false;
+    }
+
+    // ===============================================================
+    // 7. Platform Settings (`settings/{docId}`)
+    // ===============================================================
+    match /settings/{docId} {
+      // Only `settings/public` is publicly readable (get); all other settings docs are staff-only.
+      allow read: if docId == 'public' || isStaff();
+
+      // Only superadmin may create or update validated settings documents.
+      allow create: if isSuperAdmin()
+        && isValidSettingsDoc(request.resource.data, docId);
+
+      allow update: if isSuperAdmin()
+        && isValidSettingsDoc(request.resource.data, docId);
+
+      // Prevent accidental deletion of core platform settings from clients.
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // Default Catch-All Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
